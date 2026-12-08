@@ -1,0 +1,28 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://172.18.0.2:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: hyperheal
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: hyperheal
+          host: Project
+          __path__: /opt/hyperheal/project-akhir/hyperheal.log
+
+  - job_name: varlogs
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: varlogs
+          host: Project
+          __path__: /var/log/{syslog,auth.log}

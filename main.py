@@ -19,6 +19,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field
 
 import proxmox_client
+import ssh_client
 import telegram_notifier
 from ai_agent import analyze_incident
 from guardrails import sanitize_remediation_script
@@ -77,6 +78,7 @@ async def execute_pending(vmid: str, via: str) -> dict:
         raise HTTPException(status_code=404, detail=f"Tidak ada perbaikan pending untuk VM {vmid}")
 
     script = item["script"]
+    target_host = item.get("target_host", "")
     # Cek ulang guardrails sebelum eksekusi (defense in depth)
     is_safe, reason = sanitize_remediation_script(script)
     if not is_safe:
@@ -86,29 +88,37 @@ async def execute_pending(vmid: str, via: str) -> dict:
 
     base = {"incident_id": item["incident_id"], "vmid": vmid, "script": script, "via": via}
 
-    if DRY_RUN or not proxmox_client.is_configured():
+    use_proxmox = proxmox_client.is_configured()
+    use_ssh = (not use_proxmox) and ssh_client.is_configured(vmid=vmid, explicit_host=target_host)
+
+    if DRY_RUN or (not use_proxmox and not use_ssh):
         stats["remediation_simulated"] += 1
-        note = "DRY_RUN aktif" if DRY_RUN else "Proxmox belum dikonfigurasi"
+        note = "DRY_RUN aktif" if DRY_RUN else "Proxmox/SSH belum dikonfigurasi"
         _record(item["incident_id"], status="SIMULATED", via=via)
         return {**base, "action": "SIMULATED",
                 "message": f"Script TIDAK dijalankan ({note}). Ini hanya simulasi."}
 
     try:
-        result = await proxmox_client.execute_script(vmid, script)
-    except Exception as e:  # ProxmoxError, httpx error, dll.
+        if use_proxmox:
+            result = await proxmox_client.execute_script(vmid, script)
+            via_msg = f"QEMU Guest Agent VM {vmid} (node {result['node']})"
+        else:
+            result = await ssh_client.execute_script(vmid, script, explicit_host=target_host or None)
+            via_msg = f"SSH ({result['node']})"
+    except Exception as e:
         # Kembalikan ke antrean supaya admin bisa mencoba lagi
         pending_remediations.setdefault(vmid, item)
         stats["remediation_failed"] += 1
         _record(item["incident_id"], status="EXECUTION_FAILED", error=str(e), via=via)
         logger.error("Eksekusi remediasi VM %s gagal: %s", vmid, e)
-        raise HTTPException(status_code=502, detail=f"Gagal mengeksekusi di Proxmox: {e}")
+        raise HTTPException(status_code=502, detail=f"Gagal mengeksekusi remediasi: {e}")
 
     success = result["exited"] and result["exitcode"] == 0
     status = "EXECUTED" if success else ("RUNNING" if not result["exited"] else "EXECUTED_WITH_ERROR")
     stats["remediation_executed" if success else "remediation_failed"] += 1
     _record(item["incident_id"], status=status, via=via, result=result)
     return {**base, "action": status, "result": result,
-            "message": f"Script dikirim ke QEMU Guest Agent VM {vmid} (node {result['node']})."}
+            "message": f"Script dijalankan via {via_msg}."}
 
 
 def ignore_pending(vmid: str, via: str) -> dict:
@@ -214,6 +224,7 @@ class AlertWebhookPayload(BaseModel):
     model_config = ConfigDict(json_schema_extra={"examples": [{
         "vmid": "104",
         "vm_name": "cbt-server",
+        "target_host": "192.168.123.66",
         "alert_name": "HighCPU_HighRAM",
         "metrics": {"cpu_usage_pct": 98.2, "ram_usage_pct": 94.5, "swap_usage_pct": 52.0},
         "top_processes": [
@@ -227,8 +238,9 @@ class AlertWebhookPayload(BaseModel):
         ],
     }]})
 
-    vmid: str = Field(..., pattern=r"^\d{1,9}$", description="VMID Proxmox")
+    vmid: str = Field(..., pattern=r"^\d{1,9}$", description="VMID Proxmox atau ID target")
     vm_name: str = Field("", max_length=128)
+    target_host: str = Field("", max_length=255)
     alert_name: str = Field(..., min_length=1, max_length=128)
     metrics: dict[str, float] = Field(default_factory=dict)
     top_processes: list[str] = Field(default_factory=list, max_length=50)
@@ -250,7 +262,7 @@ async def handle_alert(payload: AlertWebhookPayload):
 
     evidence_pack = {
         "incident_id": incident_id,
-        "target": {"vmid": payload.vmid, "vm_name": payload.vm_name},
+        "target": {"vmid": payload.vmid, "vm_name": payload.vm_name, "target_host": payload.target_host},
         "alert": payload.alert_name,
         "telemetry_metrics": payload.metrics,
         "top_active_processes": [p[:300] for p in payload.top_processes],
@@ -284,6 +296,7 @@ async def handle_alert(payload: AlertWebhookPayload):
     pending_remediations[payload.vmid] = {
         "incident_id": incident_id,
         "vmid": payload.vmid,
+        "target_host": payload.target_host,
         "alert_name": payload.alert_name,
         "script": ai_analysis["remediation_script"],
         "rollback_script": ai_analysis.get("rollback_script", "true"),
@@ -323,6 +336,7 @@ def get_stats():
         **stats,
         "pending_count": len(pending_remediations),
         "proxmox_configured": proxmox_client.is_configured(),
+        "ssh_configured": ssh_client.is_configured(),
         "telegram_configured": telegram_notifier.is_configured(),
         "dry_run": DRY_RUN,
         "auth_enabled": bool(API_KEY),
